@@ -140,57 +140,86 @@ app.MapPost("/didit/complete", async (
         attempts.TryRemove(request.AttemptId, out _);
         return Results.BadRequest(new { message = "This verification session expired. Please start again." });
     }
-    lock (attempt.SyncRoot)
-    {
-        if (attempt.Code is not null && attempt.CodeExpiresAt > DateTime.UtcNow)
-            return Results.Ok(new { status = "Approved", code = attempt.Code, expiresAt = attempt.CodeExpiresAt });
-    }
-    var apiKey = configuration["DIDIT_API_KEY"];
-    if (string.IsNullOrWhiteSpace(apiKey))
-        return Results.Problem(title: "Didit server configuration is missing", statusCode: StatusCodes.Status503ServiceUnavailable);
-
-    using var upstreamRequest = new HttpRequestMessage(HttpMethod.Get, $"https://verification.didit.me/v3/session/{Uri.EscapeDataString(attempt.SessionId)}/decision/");
-    upstreamRequest.Headers.TryAddWithoutValidation("x-api-key", apiKey);
+    await attempt.Gate.WaitAsync(cancellationToken);
     try
     {
-        var client = httpClientFactory.CreateClient("Didit");
-        using var response = await client.SendAsync(upstreamRequest, cancellationToken);
-        if (!response.IsSuccessStatusCode)
-            return Results.Json(new { message = "The verification server could not retrieve the Didit result." }, statusCode: StatusCodes.Status502BadGateway);
-        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
-        var status = json.RootElement.TryGetProperty("status", out var statusNode) ? statusNode.GetString() : null;
-        if (!string.Equals(status, "Approved", StringComparison.OrdinalIgnoreCase))
-            return Results.Json(new { status = status ?? "In Progress", code = (string?)null }, statusCode: StatusCodes.Status202Accepted);
-        lock (attempt.SyncRoot)
+        if (attempt.SessionDeleted)
         {
-            if (attempt.Code is null || attempt.CodeExpiresAt <= DateTime.UtcNow)
-            {
-                string code;
-                Verification verification;
-                do
-                {
-                    code = RandomNumberGenerator.GetInt32(100000, 1000000).ToString();
-                    verification = new Verification { Code = code, ExpiresAt = DateTime.UtcNow.AddMinutes(5) };
-                }
-                while (!verifications.TryAdd(code, verification));
-                attempt.Code = code;
-                attempt.CodeExpiresAt = verification.ExpiresAt;
-            }
-            return Results.Ok(new { status = "Approved", code = attempt.Code, expiresAt = attempt.CodeExpiresAt });
+            if (attempt.DecisionStatus == "Approved" && attempt.Code is not null && attempt.CodeExpiresAt > DateTime.UtcNow)
+                return Results.Ok(new { status = "Approved", code = attempt.Code, expiresAt = attempt.CodeExpiresAt, deletionPending = false });
+            return Results.Ok(new { status = attempt.DecisionStatus, code = (string?)null, deletionPending = false });
         }
+
+        var apiKey = configuration["DIDIT_API_KEY"];
+        if (string.IsNullOrWhiteSpace(apiKey))
+            return Results.Problem(title: "Didit server configuration is missing", statusCode: StatusCodes.Status503ServiceUnavailable);
+
+        var client = httpClientFactory.CreateClient("Didit");
+        if (attempt.DecisionStatus is null)
+        {
+            using var decisionRequest = new HttpRequestMessage(HttpMethod.Get, $"https://verification.didit.me/v3/session/{Uri.EscapeDataString(attempt.SessionId)}/decision/");
+            decisionRequest.Headers.TryAddWithoutValidation("x-api-key", apiKey);
+            using var decisionResponse = await client.SendAsync(decisionRequest, cancellationToken);
+            if (!decisionResponse.IsSuccessStatusCode)
+                return Results.Json(new { message = "The verification server could not retrieve the Didit result." }, statusCode: StatusCodes.Status502BadGateway);
+            using var decisionJson = JsonDocument.Parse(await decisionResponse.Content.ReadAsStringAsync(cancellationToken));
+            var returnedStatus = decisionJson.RootElement.TryGetProperty("status", out var statusNode) ? statusNode.GetString() : null;
+            if (string.Equals(returnedStatus, "Approved", StringComparison.OrdinalIgnoreCase))
+                attempt.DecisionStatus = "Approved";
+            else if (string.Equals(returnedStatus, "Declined", StringComparison.OrdinalIgnoreCase))
+                attempt.DecisionStatus = "Declined";
+            else
+                return Results.Json(new { status = returnedStatus ?? "In Progress", code = (string?)null, deletionPending = false }, statusCode: StatusCodes.Status202Accepted);
+        }
+
+        using var deleteRequest = new HttpRequestMessage(HttpMethod.Delete, $"https://verification.didit.me/v3/session/{Uri.EscapeDataString(attempt.SessionId)}/delete/");
+        deleteRequest.Headers.TryAddWithoutValidation("x-api-key", apiKey);
+        deleteRequest.Content = new StringContent(JsonSerializer.Serialize(new { deletion_instruction = "privacy_erasure" }), Encoding.UTF8, "application/json");
+        using var deleteResponse = await client.SendAsync(deleteRequest, cancellationToken);
+        if (!deleteResponse.IsSuccessStatusCode && deleteResponse.StatusCode != System.Net.HttpStatusCode.NotFound)
+        {
+            app.Logger.LogWarning("Didit session deletion did not complete (HTTP {StatusCode}) for attempt {AttemptId}.", (int)deleteResponse.StatusCode, request.AttemptId);
+            return Results.Json(new { status = attempt.DecisionStatus, code = (string?)null, deletionPending = true }, statusCode: StatusCodes.Status202Accepted);
+        }
+
+        app.Logger.LogInformation("Didit session deletion completed for attempt {AttemptId} with HTTP {StatusCode}.", request.AttemptId, (int)deleteResponse.StatusCode);
+        attempt.SessionDeleted = true;
+        attempt.SessionId = string.Empty;
+        if (attempt.DecisionStatus == "Declined")
+            return Results.Ok(new { status = "Declined", code = (string?)null, deletionPending = false });
+
+        if (attempt.Code is null || attempt.CodeExpiresAt <= DateTime.UtcNow)
+        {
+            string code;
+            Verification verification;
+            do
+            {
+                code = RandomNumberGenerator.GetInt32(100000, 1000000).ToString();
+                verification = new Verification { Code = code, ExpiresAt = DateTime.UtcNow.AddMinutes(5) };
+            }
+            while (!verifications.TryAdd(code, verification));
+            attempt.Code = code;
+            attempt.CodeExpiresAt = verification.ExpiresAt;
+        }
+        return Results.Ok(new { status = "Approved", code = attempt.Code, expiresAt = attempt.CodeExpiresAt, deletionPending = false });
     }
     catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
     {
+        if (attempt.DecisionStatus is "Approved" or "Declined")
+            return Results.Json(new { status = attempt.DecisionStatus, code = (string?)null, deletionPending = true }, statusCode: StatusCodes.Status202Accepted);
         return Results.Json(new { message = "Checking the Didit result timed out. Please try again." }, statusCode: StatusCodes.Status504GatewayTimeout);
     }
     catch (HttpRequestException)
     {
+        if (attempt.DecisionStatus is "Approved" or "Declined")
+            return Results.Json(new { status = attempt.DecisionStatus, code = (string?)null, deletionPending = true }, statusCode: StatusCodes.Status202Accepted);
         return Results.Json(new { message = "Could not contact Didit to check the result." }, statusCode: StatusCodes.Status502BadGateway);
     }
     catch (JsonException)
     {
         return Results.Json(new { message = "Didit returned an unreadable decision." }, statusCode: StatusCodes.Status502BadGateway);
     }
+    finally { attempt.Gate.Release(); }
 });
 
 app.MapPost("/checkCode", (CheckRequest request) =>
@@ -232,7 +261,9 @@ sealed class DiditAttempt
     public DateTime ExpiresAt { get; set; }
     public string? Code { get; set; }
     public DateTime CodeExpiresAt { get; set; }
-    public object SyncRoot { get; } = new();
+    public string? DecisionStatus { get; set; }
+    public bool SessionDeleted { get; set; }
+    public SemaphoreSlim Gate { get; } = new(1, 1);
 }
 
 sealed class Verification
