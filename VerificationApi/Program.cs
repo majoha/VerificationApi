@@ -2,234 +2,185 @@ using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Microsoft.AspNetCore.Http.Features;
 
 var builder = WebApplication.CreateBuilder(args);
-
-// The browser app calls this API. CORS is not authentication; verification decisions
-// are enforced below using FaceTec's server response, not a browser-supplied pass flag.
+builder.Services.Configure<FormOptions>(options => options.MultipartBodyLengthLimit = 3 * 1024 * 1024);
 builder.Services.AddCors(options =>
 {
-    options.AddPolicy("BrowserClients", policy =>
+    options.AddPolicy("GenuMe", policy =>
     {
-        policy.AllowAnyOrigin().AllowAnyHeader().AllowAnyMethod();
+        var origin = builder.Configuration["GENU_ALLOWED_ORIGIN"];
+        if (!string.IsNullOrWhiteSpace(origin)) policy.WithOrigins(origin.TrimEnd('/'));
+        policy.AllowAnyHeader().AllowAnyMethod();
     });
 });
-
-builder.Services.AddHttpClient("FaceTec", client =>
-{
-    client.Timeout = TimeSpan.FromMinutes(2);
-});
+builder.Services.AddHttpClient("Didit", client => client.Timeout = TimeSpan.FromSeconds(45));
 
 var app = builder.Build();
-app.UseCors("BrowserClients");
+app.UseCors("GenuMe");
 
-// These stores are in memory for this demo. Render restarts clear outstanding attempts/codes.
-var attempts = new ConcurrentDictionary<string, LivenessAttempt>(StringComparer.Ordinal);
+// Demo state is held in memory and is cleared when the Render service restarts.
+var attempts = new ConcurrentDictionary<string, DiditAttempt>(StringComparer.Ordinal);
 var verifications = new ConcurrentDictionary<string, Verification>(StringComparer.Ordinal);
 
 app.MapGet("/", () => Results.Ok(new { status = "API is running" }));
 
-// Person A starts an attempt before FaceTec opens. Render creates the attempt ID.
-app.MapPost("/startVerificationAttempt", () =>
-{
-    RemoveExpiredEntries(attempts, verifications);
-
-    var attemptId = Guid.NewGuid().ToString("N");
-    var attempt = new LivenessAttempt
-    {
-        AttemptId = attemptId,
-        ExpiresAt = DateTime.UtcNow.AddMinutes(10)
-    };
-    attempts[attemptId] = attempt;
-
-    return Results.Ok(new
-    {
-        attemptId = attempt.AttemptId,
-        expiresAt = attempt.ExpiresAt
-    });
-});
-
-// Proxy FaceTec Browser SDK request blobs through Render, rather than letting the
-// browser call FaceTec's Testing API directly. Only the server records livenessProven.
-app.MapPost("/facetec/process-request", async (
-    HttpContext context,
-    FaceTecProcessRequest request,
+app.MapPost("/didit/session", async (
+    HttpRequest request,
     IHttpClientFactory httpClientFactory,
     IConfiguration configuration,
     CancellationToken cancellationToken) =>
 {
-    if (string.IsNullOrWhiteSpace(request.RequestBlob))
+    RemoveExpiredEntries(attempts, verifications);
+    var apiKey = configuration["DIDIT_API_KEY"];
+    var workflowId = configuration["DIDIT_WORKFLOW_ID"];
+    var callbackBase = configuration["DIDIT_CALLBACK_URL"];
+    if (string.IsNullOrWhiteSpace(apiKey) || string.IsNullOrWhiteSpace(workflowId) || string.IsNullOrWhiteSpace(callbackBase))
+        return Results.Problem(title: "Didit Sandbox is not configured", detail: "Set DIDIT_API_KEY, DIDIT_WORKFLOW_ID, and DIDIT_CALLBACK_URL on the VerificationApi Render service.", statusCode: StatusCodes.Status503ServiceUnavailable);
+    if (!Uri.TryCreate(callbackBase, UriKind.Absolute, out var callbackUri) || callbackUri.Scheme != Uri.UriSchemeHttps)
+        return Results.Problem(title: "Didit callback configuration is invalid", statusCode: StatusCodes.Status503ServiceUnavailable);
+    if (!request.HasFormContentType) return Results.BadRequest(new { message = "Upload a photo to start verification." });
+
+    IFormCollection form;
+    try { form = await request.ReadFormAsync(cancellationToken); }
+    catch (InvalidDataException) { return Results.BadRequest(new { message = "The photo upload is too large or invalid." }); }
+    var photo = form.Files.GetFile("photo");
+    if (photo is null || photo.Length == 0 || photo.Length > 2 * 1024 * 1024)
+        return Results.BadRequest(new { message = "Choose a photo no larger than 2 MB." });
+    if (photo.ContentType is not ("image/jpeg" or "image/png" or "image/webp"))
+        return Results.BadRequest(new { message = "Choose a JPG, PNG, or WebP photo." });
+    if (!string.Equals(form["biometricConsent"], "true", StringComparison.OrdinalIgnoreCase))
+        return Results.BadRequest(new { message = "Consent is required before the photo is sent for face matching." });
+
+    byte[] photoBytes;
+    await using (var stream = new MemoryStream())
     {
-        return Results.BadRequest(new { message = "FaceTec requestBlob is required." });
+        await photo.CopyToAsync(stream, cancellationToken);
+        photoBytes = stream.ToArray();
     }
 
-    LivenessAttempt? attempt = null;
-    if (!string.IsNullOrWhiteSpace(request.AttemptId))
+    var attemptId = Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
+    var callbackBuilder = new UriBuilder(callbackUri);
+    var existingQuery = callbackBuilder.Query.TrimStart('?');
+    callbackBuilder.Query = string.IsNullOrEmpty(existingQuery)
+        ? "attemptId=" + Uri.EscapeDataString(attemptId)
+        : existingQuery + "&attemptId=" + Uri.EscapeDataString(attemptId);
+    var sessionRequest = new
     {
-        if (!attempts.TryGetValue(request.AttemptId, out attempt) || attempt.ExpiresAt <= DateTime.UtcNow)
-        {
-            return Results.BadRequest(new { message = "This verification attempt is missing or expired. Press Verify to start again." });
-        }
-    }
+        workflow_id = workflowId,
+        portrait_image = Convert.ToBase64String(photoBytes),
+        vendor_data = attemptId,
+        callback = callbackBuilder.Uri.ToString(),
+        language = "en",
+        biometric_consent = new { given_at = DateTime.UtcNow, text_version = "genu-face-check-v1" }
+    };
 
-    var deviceKey = configuration["FACETEC_DEVICE_KEY"];
-    if (string.IsNullOrWhiteSpace(deviceKey))
-    {
-        return Results.Problem(
-            title: "FaceTec server configuration is missing",
-            detail: "Set the FACETEC_DEVICE_KEY environment variable on the Render API service.",
-            statusCode: StatusCodes.Status503ServiceUnavailable);
-    }
-
-    var testingApiHeader = context.Request.Headers["X-Testing-API-Header"].FirstOrDefault();
-    if (string.IsNullOrWhiteSpace(testingApiHeader))
-    {
-        return Results.BadRequest(new { message = "FaceTec Testing API header is missing. Refresh the page and try again." });
-    }
-
-    // Defaults to FaceTec's Testing API for this demo. A production integration should
-    // use the FaceTec endpoint and credentials assigned for the customer-managed setup.
-    var faceTecEndpoint = configuration["FACETEC_API_ENDPOINT"]
-        ?? "https://api.facetec.com/api/v4/biometrics/process-request";
-
-    using var upstreamRequest = new HttpRequestMessage(HttpMethod.Post, faceTecEndpoint);
-    upstreamRequest.Headers.TryAddWithoutValidation("X-Device-Key", deviceKey);
-    upstreamRequest.Headers.TryAddWithoutValidation("X-Testing-API-Header", testingApiHeader);
-    upstreamRequest.Content = new StringContent(
-        JsonSerializer.Serialize(new { requestBlob = request.RequestBlob }),
-        Encoding.UTF8,
-        "application/json");
-
-    HttpResponseMessage upstreamResponse;
-    string responseBody;
+    using var upstreamRequest = new HttpRequestMessage(HttpMethod.Post, "https://verification.didit.me/v3/session/");
+    upstreamRequest.Headers.TryAddWithoutValidation("x-api-key", apiKey);
+    upstreamRequest.Content = new StringContent(JsonSerializer.Serialize(sessionRequest), Encoding.UTF8, "application/json");
     try
     {
-        var client = httpClientFactory.CreateClient("FaceTec");
-        upstreamResponse = await client.SendAsync(upstreamRequest, cancellationToken);
-        using (upstreamResponse)
+        var client = httpClientFactory.CreateClient("Didit");
+        using var response = await client.SendAsync(upstreamRequest, cancellationToken);
+        if (!response.IsSuccessStatusCode)
+            return Results.Json(new { message = "Didit could not start the Sandbox check. Check the workflow, API key privileges, and allowed callback domain." }, statusCode: StatusCodes.Status502BadGateway);
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
+        if (!json.RootElement.TryGetProperty("session_id", out var sessionIdNode) ||
+            !json.RootElement.TryGetProperty("url", out var urlNode) ||
+            string.IsNullOrWhiteSpace(sessionIdNode.GetString()) ||
+            !Uri.TryCreate(urlNode.GetString(), UriKind.Absolute, out var hostedUrl) || hostedUrl.Scheme != Uri.UriSchemeHttps)
+            return Results.Json(new { message = "Didit returned an invalid session response." }, statusCode: StatusCodes.Status502BadGateway);
+        attempts[attemptId] = new DiditAttempt { SessionId = sessionIdNode.GetString()!, ExpiresAt = DateTime.UtcNow.AddHours(1) };
+        return Results.Ok(new { attemptId, url = hostedUrl.ToString() });
+    }
+    catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+    {
+        return Results.Json(new { message = "Starting the Didit check timed out. Please try again." }, statusCode: StatusCodes.Status504GatewayTimeout);
+    }
+    catch (HttpRequestException)
+    {
+        return Results.Json(new { message = "Could not contact Didit. Please try again." }, statusCode: StatusCodes.Status502BadGateway);
+    }
+    catch (JsonException)
+    {
+        return Results.Json(new { message = "Didit returned an unreadable session response." }, statusCode: StatusCodes.Status502BadGateway);
+    }
+});
+
+app.MapPost("/didit/complete", async (
+    DiditCompleteRequest request,
+    IHttpClientFactory httpClientFactory,
+    IConfiguration configuration,
+    CancellationToken cancellationToken) =>
+{
+    RemoveExpiredEntries(attempts, verifications);
+    if (string.IsNullOrWhiteSpace(request.AttemptId) || !attempts.TryGetValue(request.AttemptId, out var attempt))
+        return Results.BadRequest(new { message = "This verification session is missing or expired. Please start again." });
+    if (attempt.ExpiresAt <= DateTime.UtcNow)
+    {
+        attempts.TryRemove(request.AttemptId, out _);
+        return Results.BadRequest(new { message = "This verification session expired. Please start again." });
+    }
+    lock (attempt.SyncRoot)
+    {
+        if (attempt.Code is not null && attempt.CodeExpiresAt > DateTime.UtcNow)
+            return Results.Ok(new { status = "Approved", code = attempt.Code, expiresAt = attempt.CodeExpiresAt });
+    }
+    var apiKey = configuration["DIDIT_API_KEY"];
+    if (string.IsNullOrWhiteSpace(apiKey))
+        return Results.Problem(title: "Didit server configuration is missing", statusCode: StatusCodes.Status503ServiceUnavailable);
+
+    using var upstreamRequest = new HttpRequestMessage(HttpMethod.Get, $"https://verification.didit.me/v3/session/{Uri.EscapeDataString(attempt.SessionId)}/decision/");
+    upstreamRequest.Headers.TryAddWithoutValidation("x-api-key", apiKey);
+    try
+    {
+        var client = httpClientFactory.CreateClient("Didit");
+        using var response = await client.SendAsync(upstreamRequest, cancellationToken);
+        if (!response.IsSuccessStatusCode)
+            return Results.Json(new { message = "The verification server could not retrieve the Didit result." }, statusCode: StatusCodes.Status502BadGateway);
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
+        var status = json.RootElement.TryGetProperty("status", out var statusNode) ? statusNode.GetString() : null;
+        if (!string.Equals(status, "Approved", StringComparison.OrdinalIgnoreCase))
+            return Results.Json(new { status = status ?? "In Progress", code = (string?)null }, statusCode: StatusCodes.Status202Accepted);
+        lock (attempt.SyncRoot)
         {
-            responseBody = await upstreamResponse.Content.ReadAsStringAsync(cancellationToken);
-            if (!upstreamResponse.IsSuccessStatusCode)
+            if (attempt.Code is null || attempt.CodeExpiresAt <= DateTime.UtcNow)
             {
-                // Do not log biometric request/response contents. Return a generic error to the browser.
-                return Results.Json(
-                    new { message = "FaceTec could not process the session request. Please try again." },
-                    statusCode: StatusCodes.Status502BadGateway);
+                string code;
+                Verification verification;
+                do
+                {
+                    code = RandomNumberGenerator.GetInt32(100000, 1000000).ToString();
+                    verification = new Verification { Code = code, ExpiresAt = DateTime.UtcNow.AddMinutes(5) };
+                }
+                while (!verifications.TryAdd(code, verification));
+                attempt.Code = code;
+                attempt.CodeExpiresAt = verification.ExpiresAt;
             }
+            return Results.Ok(new { status = "Approved", code = attempt.Code, expiresAt = attempt.CodeExpiresAt });
         }
     }
     catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
     {
-        return Results.Json(new { message = "The FaceTec request timed out. Please try again." }, statusCode: StatusCodes.Status504GatewayTimeout);
+        return Results.Json(new { message = "Checking the Didit result timed out. Please try again." }, statusCode: StatusCodes.Status504GatewayTimeout);
     }
     catch (HttpRequestException)
     {
-        return Results.Json(new { message = "Could not contact the FaceTec service. Please try again." }, statusCode: StatusCodes.Status502BadGateway);
+        return Results.Json(new { message = "Could not contact Didit to check the result." }, statusCode: StatusCodes.Status502BadGateway);
     }
-
-    // FaceTec's server response may include result.livenessProven. Only this server-side
-    // response is trusted; client-supplied success flags are never accepted.
-    if (attempt is not null)
+    catch (JsonException)
     {
-        try
-        {
-            using var json = JsonDocument.Parse(responseBody);
-            if (json.RootElement.ValueKind == JsonValueKind.Object &&
-                json.RootElement.TryGetProperty("result", out var result) &&
-                result.ValueKind == JsonValueKind.Object &&
-                result.TryGetProperty("livenessProven", out var livenessProven) &&
-                (livenessProven.ValueKind == JsonValueKind.True || livenessProven.ValueKind == JsonValueKind.False))
-            {
-                lock (attempt.SyncRoot)
-                {
-                    if (!attempt.CodeCreated && attempt.ExpiresAt > DateTime.UtcNow)
-                    {
-                        attempt.LivenessVerdictReceived = true;
-                        attempt.LivenessProven = livenessProven.GetBoolean();
-                    }
-                }
-            }
-        }
-        catch (JsonException)
-        {
-            return Results.Json(new { message = "FaceTec returned an unreadable response." }, statusCode: StatusCodes.Status502BadGateway);
-        }
-    }
-
-    // Return FaceTec's response exactly as the Browser SDK expects it, including responseBlob.
-    return Results.Content(responseBody, "application/json", Encoding.UTF8, StatusCodes.Status200OK);
-});
-
-// This endpoint requires an attempt which FaceTec's server has marked as livenessProven.
-// Calling /createVerification directly is no longer enough to get a code.
-app.MapPost("/createVerification", (CreateVerificationRequest request) =>
-{
-    RemoveExpiredEntries(attempts, verifications);
-
-    if (string.IsNullOrWhiteSpace(request.AttemptId) || !attempts.TryGetValue(request.AttemptId, out var attempt))
-    {
-        return Results.BadRequest(new
-        {
-            valid = false,
-            message = "Verification attempt not found or expired. Please complete FaceTec liveness first."
-        });
-    }
-
-    lock (attempt.SyncRoot)
-    {
-        if (attempt.ExpiresAt <= DateTime.UtcNow)
-        {
-            attempts.TryRemove(request.AttemptId, out _);
-            return Results.BadRequest(new { valid = false, message = "Verification attempt expired. Please try again." });
-        }
-
-        if (attempt.CodeCreated)
-        {
-            return Results.Conflict(new { valid = false, message = "A code has already been created for this attempt." });
-        }
-
-        if (!attempt.LivenessVerdictReceived || !attempt.LivenessProven)
-        {
-            return Results.BadRequest(new
-            {
-                valid = false,
-                message = "FaceTec has not confirmed a successful liveness check. No code was created. Please try again."
-            });
-        }
-
-        string code;
-        Verification verification;
-        do
-        {
-            code = RandomNumberGenerator.GetInt32(100000, 1000000).ToString();
-            verification = new Verification
-            {
-                Code = code,
-                ExpiresAt = DateTime.UtcNow.AddMinutes(5)
-            };
-        }
-        while (!verifications.TryAdd(code, verification));
-
-        attempt.CodeCreated = true;
-
-        return Results.Ok(new
-        {
-            verification.Code,
-            verification.ExpiresAt
-        });
+        return Results.Json(new { message = "Didit returned an unreadable decision." }, statusCode: StatusCodes.Status502BadGateway);
     }
 });
 
 app.MapPost("/checkCode", (CheckRequest request) =>
 {
     RemoveExpiredEntries(attempts, verifications);
-
     var code = (request.Code ?? string.Empty).Trim();
     if (!verifications.TryGetValue(code, out var verification))
-    {
         return Results.Ok(new { valid = false, message = "Code not found, expired, or already used." });
-    }
-
     lock (verification.SyncRoot)
     {
         if (verification.ExpiresAt <= DateTime.UtcNow || verification.Verified)
@@ -237,43 +188,32 @@ app.MapPost("/checkCode", (CheckRequest request) =>
             verifications.TryRemove(code, out _);
             return Results.Ok(new { valid = false, message = "Code not found, expired, or already used." });
         }
-
         verification.Verified = true;
-        verifications.TryRemove(code, out _); // A verification code is one-time use.
+        verifications.TryRemove(code, out _);
         return Results.Ok(new { valid = true });
     }
 });
 
 app.Run();
 
-static void RemoveExpiredEntries(
-    ConcurrentDictionary<string, LivenessAttempt> attempts,
-    ConcurrentDictionary<string, Verification> verifications)
+static void RemoveExpiredEntries(ConcurrentDictionary<string, DiditAttempt> attempts, ConcurrentDictionary<string, Verification> verifications)
 {
     var now = DateTime.UtcNow;
     foreach (var entry in attempts)
-    {
-        if (entry.Value.ExpiresAt <= now)
-            attempts.TryRemove(entry.Key, out _);
-    }
+        if (entry.Value.ExpiresAt <= now) attempts.TryRemove(entry.Key, out _);
     foreach (var entry in verifications)
-    {
-        if (entry.Value.ExpiresAt <= now)
-            verifications.TryRemove(entry.Key, out _);
-    }
+        if (entry.Value.ExpiresAt <= now) verifications.TryRemove(entry.Key, out _);
 }
 
-record FaceTecProcessRequest(string RequestBlob, string? AttemptId);
-record CreateVerificationRequest(string AttemptId);
+record DiditCompleteRequest(string AttemptId);
 record CheckRequest(string? Code);
 
-sealed class LivenessAttempt
+sealed class DiditAttempt
 {
-    public string AttemptId { get; set; } = string.Empty;
+    public string SessionId { get; set; } = string.Empty;
     public DateTime ExpiresAt { get; set; }
-    public bool LivenessVerdictReceived { get; set; }
-    public bool LivenessProven { get; set; }
-    public bool CodeCreated { get; set; }
+    public string? Code { get; set; }
+    public DateTime CodeExpiresAt { get; set; }
     public object SyncRoot { get; } = new();
 }
 
