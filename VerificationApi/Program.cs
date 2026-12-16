@@ -84,7 +84,25 @@ app.MapPost("/didit/session", async (
         var client = httpClientFactory.CreateClient("Didit");
         using var response = await client.SendAsync(upstreamRequest, cancellationToken);
         if (!response.IsSuccessStatusCode)
-            return Results.Json(new { message = "Didit could not start the Sandbox check. Check the workflow, API key privileges, and allowed callback domain." }, statusCode: StatusCodes.Status502BadGateway);
+        {
+            var providerBody = await response.Content.ReadAsStringAsync(cancellationToken);
+            var providerDetail = string.Empty;
+            try
+            {
+                using var errorJson = JsonDocument.Parse(providerBody);
+                if (errorJson.RootElement.ValueKind == JsonValueKind.Object)
+                {
+                    if (errorJson.RootElement.TryGetProperty("detail", out var detailNode) && detailNode.ValueKind == JsonValueKind.String)
+                        providerDetail = detailNode.GetString() ?? string.Empty;
+                    else if (errorJson.RootElement.TryGetProperty("message", out var messageNode) && messageNode.ValueKind == JsonValueKind.String)
+                        providerDetail = messageNode.GetString() ?? string.Empty;
+                }
+            }
+            catch (JsonException) { }
+            if (providerDetail.Length > 400) providerDetail = providerDetail[..400];
+            if (string.IsNullOrWhiteSpace(providerDetail)) providerDetail = "Didit returned no error details.";
+            return Results.Json(new { message = $"Didit rejected session creation (HTTP {(int)response.StatusCode}). {providerDetail}" }, statusCode: StatusCodes.Status502BadGateway);
+        }
         using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
         if (!json.RootElement.TryGetProperty("session_id", out var sessionIdNode) ||
             !json.RootElement.TryGetProperty("url", out var urlNode) ||
@@ -224,3 +242,4 @@ sealed class Verification
     public DateTime ExpiresAt { get; set; }
     public object SyncRoot { get; } = new();
 }
+
